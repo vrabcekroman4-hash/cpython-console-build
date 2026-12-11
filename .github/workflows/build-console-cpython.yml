@@ -1,0 +1,72 @@
+name: CPython console test build
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    if: github.event.repository.private == false
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          repository: python/cpython
+          ref: 6cb20a219a860eaf687b2d968b41c480c7461909
+          path: upstream
+          persist-credentials: false
+      - name: Preflight, build and check candidate
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          if (-not [Environment]::Is64BitProcess -or $env:RUNNER_OS -ne 'Windows') { throw 'Unexpected runner' }
+          $vswhere = 'C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = @(& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath)
+          if ($vs.Count -ne 1 -or -not $vs[0]) { throw 'MSVC not found' }
+          $sdk = @(Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\Lib' -Directory | Where-Object { Test-Path (Join-Path $_.FullName 'um\x64\kernel32.lib') })
+          if ($sdk.Count -eq 0) { throw 'x64 Windows SDK not found' }
+          $patch = (Resolve-Path 'patches/console-manifest.patch').Path
+          $out = Join-Path $env:GITHUB_WORKSPACE 'console-cpython-3.13.5-x64'
+          if (Test-Path $out) { throw 'Output already exists' }
+          Push-Location upstream
+          try {
+            if ((git rev-parse HEAD) -cne '6cb20a219a860eaf687b2d968b41c480c7461909') { throw 'Unexpected source commit' }
+            $manifest = (Resolve-Path 'PC/python.manifest').Path
+            $bytesText = [IO.File]::ReadAllText($manifest)
+            if ($bytesText.Contains([string][char]13)) { [IO.File]::WriteAllText($manifest,$bytesText.Replace([string][char]13,''),[Text.UTF8Encoding]::new($false)) }
+            if ((Get-FileHash $manifest).Hash -ne 'bd76c737191489222cc219b605648fee50ae2721a7d1af7ebd756b429dee7ec2') { throw 'Unexpected input manifest' }
+            git apply --check -- $patch
+            git apply -- $patch
+            $changed = @(git diff --name-only)
+            if ($changed.Count -ne 1 -or $changed[0] -cne 'PC/python.manifest') { throw 'Unexpected modified paths' }
+            if ((Get-FileHash $manifest).Hash -ne '552b2e93baac6ac398e51da7b56e14befc2e7efe8d2d859c412122380f7cd847') { throw 'Unexpected patched manifest' }
+            & .\PCbuild\build.bat -p x64 -c Release -e --no-tkinter
+            $build = (Resolve-Path 'PCbuild/amd64').Path
+            & (Join-Path $build 'python.exe') -I -B 'PC/layout' --source (Get-Location).Path --build $build --arch amd64 --preset-embed --copy $out
+            foreach ($name in 'python.exe','python313.dll') {
+              $bytes = [IO.File]::ReadAllBytes((Join-Path $out $name))
+              if ([BitConverter]::ToUInt16($bytes,([BitConverter]::ToInt32($bytes,60)+4)) -ne 0x8664) { throw "Not x64: $name" }
+              $ascii = [Text.Encoding]::ASCII.GetString($bytes)
+              $man = [regex]::Matches($ascii,'(?is)<assembly(?=[\s>])[^<]{0,800}>.{0,20000}?</assembly>')
+              if ($man.Count -ne 1 -or $man[0].Value -match 'Microsoft\.Windows\.Common-Controls' -or $man[0].Value -notmatch 'level="asInvoker"\s+uiAccess="false"') { throw "Unexpected PE manifest: $name" }
+            }
+            & (Join-Path $out 'python.exe') -I -B -c "import ctypes, hashlib, json, struct, unicodedata, sys; assert sys.version_info[:3] == (3,13,5); assert len(hashlib.sha256(b'console-smoke').digest()) == 32; print('CONSOLE_SMOKE_PASS')"
+            $files = @(Get-ChildItem -LiteralPath $out -File -Recurse | Sort-Object FullName | ForEach-Object {
+              [ordered]@{ path=$_.FullName.Substring($out.Length+1); length=$_.Length; sha256=(Get-FileHash -LiteralPath $_.FullName).Hash }
+            })
+            [ordered]@{ verdict='WINDOWS_BUILD_AND_CONSOLE_SMOKE_ONLY'; commit=(git rev-parse HEAD); image_version=$env:ImageVersion; sdk_seen=@($sdk.Name); lpac_tested=$false; t04_tested=$false; files=$files } |
+              ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $out 'BUILD_EVIDENCE.json') -Encoding utf8
+          } finally {
+            Pop-Location
+          }
+      - name: Keep candidate briefly
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: console-cpython-3.13.5-x64-review
+          path: console-cpython-3.13.5-x64
+          if-no-files-found: error
+          retention-days: 1
