@@ -29,7 +29,17 @@ jobs:
           if ($vs.Count -ne 1 -or -not $vs[0]) { throw 'MSVC not found' }
           $sdk = @(Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\Lib' -Directory | Where-Object { Test-Path (Join-Path $_.FullName 'um\x64\kernel32.lib') })
           if ($sdk.Count -eq 0) { throw 'x64 Windows SDK not found' }
-          $patch = (Resolve-Path 'patches/console-manifest.patch').Path
+          $patchInput = (Resolve-Path 'patches/console-manifest.patch').Path
+          $patch = Join-Path $env:RUNNER_TEMP 'console-manifest.lf.patch'
+          if (Test-Path -LiteralPath $patch) { throw 'Normalized patch already exists' }
+          $utf8 = [Text.UTF8Encoding]::new($false,$true)
+          $sourcePatchHash = (Get-FileHash -LiteralPath $patchInput -Algorithm SHA256).Hash
+          $patchText = [IO.File]::ReadAllText($patchInput,$utf8)
+          $patchText = $patchText.Replace(([string][char]13+[char]10),[string][char]10)
+          [IO.File]::WriteAllText($patch,$patchText,$utf8)
+          $patchHash = (Get-FileHash -LiteralPath $patch -Algorithm SHA256).Hash
+          if ($patchHash -ne 'c36f03245f968bcaba741a1dbb4de84899938d9343ecdb1f92cfc13ae998ba9d') { throw 'Unexpected normalized patch identity' }
+          Write-Host "Patch SHA256 before normalization: $sourcePatchHash; after normalization: $patchHash"
           $out = Join-Path $env:GITHUB_WORKSPACE 'console-cpython-3.13.5-x64'
           if (Test-Path $out) { throw 'Output already exists' }
           Push-Location upstream
@@ -39,8 +49,8 @@ jobs:
             $bytesText = [IO.File]::ReadAllText($manifest)
             if ($bytesText.Contains([string][char]13)) { [IO.File]::WriteAllText($manifest,$bytesText.Replace([string][char]13,''),[Text.UTF8Encoding]::new($false)) }
             if ((Get-FileHash $manifest).Hash -ne 'bd76c737191489222cc219b605648fee50ae2721a7d1af7ebd756b429dee7ec2') { throw 'Unexpected input manifest' }
-            git apply --check -- $patch
-            git apply -- $patch
+            git -c core.autocrlf=false -c core.eol=lf apply --check -- $patch
+            git -c core.autocrlf=false -c core.eol=lf apply -- $patch
             $changed = @(git diff --name-only)
             if ($changed.Count -ne 1 -or $changed[0] -cne 'PC/python.manifest') { throw 'Unexpected modified paths' }
             if ((Get-FileHash $manifest).Hash -ne '552b2e93baac6ac398e51da7b56e14befc2e7efe8d2d859c412122380f7cd847') { throw 'Unexpected patched manifest' }
